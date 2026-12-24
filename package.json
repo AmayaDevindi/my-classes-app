@@ -1,0 +1,10 @@
+{
+  "name": "my-classes-app",
+  "productName": "My Classes",
+  "version": "1.1.0",
+  "description": "My Classes",
+  "author": "Amaya Devindi",
+  "private": true,
+  "type": "module",
+  "main": "desktop.js"
+}

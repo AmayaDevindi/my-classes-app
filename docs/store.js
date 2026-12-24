@@ -1,5 +1,5 @@
 // Where the screens read and save. The laptop uses its own folders, the phone uses the private GitHub repository.
-import { DATA_FILE, emptyData, mergeData, sameData, stable } from './lib.js';
+import { DATA_FILE, emptyData, mergeData, sameData, stable, mergeMarks } from './lib.js';
 
 class Base extends EventTarget {
   data = emptyData(); files = []; status = { ready: false, busy: false, error: '', last: '', waiting: 0, big: [] }; settings = {};
@@ -132,7 +132,8 @@ export class Phone extends Base {
     }
     for (const path of Object.keys(this.pending)) {
       const p = this.pending[path]; let to = path;
-      if (p.base && this.shas[path] && this.shas[path].sha !== p.base) to = path.replace(/(\.\w+)?$/, ' (phone copy)$1');
+      if (path.startsWith('_app/marks/') && this.shas[path] && this.shas[path].sha !== p.base) { try { p.text = JSON.stringify(mergeMarks(JSON.parse(p.text), JSON.parse(await (await this.blob(this.shas[path].sha)).text()))); } catch { this.more = true; continue; } }
+      else if (p.base && this.shas[path] && this.shas[path].sha !== p.base) to = path.replace(/(\.\w+)?$/, ' (phone copy)$1');
       const sha = await this.put(to, await b64(p.blob || new Blob([p.text])), this.shas[to]?.sha, 'Note changed on the phone');
       if (sha) { if (p.text !== undefined) await DB.set('blobs', sha, new Blob([p.text])); if (this.pending[path] === p) delete this.pending[path]; else this.pending[path].base = sha; await DB.set('kv', 'pending', this.pending); } else this.more = true;
     }

@@ -2,13 +2,14 @@ import * as L from './lib.js';
 import { h, icon, btn, field, toast, dialog, ask, when } from './ui.js';
 import { Laptop, Phone } from './store.js';
 import { Calendar, today } from './calendar.js';
-import { render, bookPages, pictures } from './md.js';
+import { render, bookPages, resolve } from './md.js';
+import { makeReader } from './reader.js';
 
 const laptop = ['localhost', '127.0.0.1'].includes(location.hostname) && !new URLSearchParams(location.search).has('phone');
 const store = laptop ? new Laptop() : new Phone();
 const root = document.getElementById('app');
-const cal = new Calendar(store, () => { if (page() === 'today') paint(); });
-const S = { shut: localStorage.shut === '1' || innerWidth <= 760, cls: localStorage.cls || '', tab: 'Notes', open: {}, folds: {}, edit: null, notes: {}, form: null, path: '', sec: 0, side: '', pageNo: 0 };
+const cal = new Calendar(store, () => { if (page() === 'today' || (page() === 'notes' && S.tab === 'Overview' && document.activeElement?.id !== 'plannote')) paint(); });
+const S = { shut: localStorage.shut === '1' || innerWidth <= 760, cls: localStorage.cls || '', tab: 'Overview', read: null, open: {}, folds: {}, edit: null, notes: {}, form: null, path: '', sec: 0, side: '', pageNo: 0 };
 const page = () => (location.hash.slice(1).split('/')[0] || 'today');
 const go = (p) => { location.hash = p; };
 const safely = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message, 7000); } };
@@ -18,12 +19,14 @@ const nice = (f) => { const m = /^(?:(.+?)-)?G(\d+)-(.+)$/.exec(f); return m ? (
 
 /* ================= frame ================= */
 function paint() {
+  if (theReader?.isFull() && theReader.el.parentNode.isConnected) { S.wait = true; return; }   // wait until the full screen is closed
   const p = page(), keep = document.activeElement?.id, side = root.querySelector('.side')?.scrollTop, y = scrollY;
   root.className = S.shut ? 'shut' : '';
   const screen = { today: todayPage, notes: notesPage, fees: feesPage, settings: settingsPage }[p] || todayPage;
   const nav = [['today', 'Today', 'today'], ['notes', 'Notes and lessons', 'notes'], ['fees', 'Attendance and fees', 'fees'], ['settings', 'Settings', 'cog']];
   const link = (short) => nav.map(([id, name, ic]) => h('a', { class: short ? '' : 'nav', href: '#' + id, 'aria-current': p === id && 'page', onclick: closeDrawer }, icon(ic), short ? name.split(' ')[0] : name));
   const main = h('main', null, screen());
+  if (theReader?.el.closest('#app')) { if (park?.moveBefore) park.moveBefore(theReader.el, null); else (park || document.body).append(theReader.el); }
   root.replaceChildren(
     h('nav', { class: 'side', 'aria-label': 'Main' }, h('div', { class: 'brand' }, 'My classes', h('button', { type: 'button', class: 'icon', 'aria-label': 'Hide the side panel', title: 'Hide', onclick: () => shut(true) }, icon('side'))),
       link(), backupBox(), p === 'notes' ? lessonList() : classList()),
@@ -31,7 +34,7 @@ function paint() {
   const opener = h('button', { id: 'opener', type: 'button', class: 'icon', 'aria-label': 'Show the side panel', title: 'Show', onclick: () => shut(false) }, icon('menu'));
   const head = main.querySelector('#top'); innerWidth <= 760 && head ? head.prepend(opener) : root.append(opener);
   if (side) root.querySelector('.side').scrollTop = side;
-  scrollTo(0, y); if (keep) document.getElementById(keep)?.focus();
+  placeReader(); scrollTo(0, y); if (keep) document.getElementById(keep)?.focus();
 }
 function shut(v) { S.shut = v; if (innerWidth > 760) localStorage.shut = v ? '1' : '0'; paint(); }
 function closeDrawer() { if (innerWidth <= 760) S.shut = true; }
@@ -42,6 +45,7 @@ function backupBox() {
   const s = store.status, w = s.waiting;
   const line = s.busy ? s.message || (laptop ? 'Backing up' : 'Updating') : s.error ? s.error : !s.ready ? (laptop ? 'GitHub is not connected yet' : 'Not connected yet') : w ? w + (w === 1 ? ' change' : ' changes') + ' waiting' : laptop ? 'Everything is backed up' : 'Everything is up to date';
   return h('div', { class: 'back', id: 'backup' }, h('div', { class: 'soft' }, laptop ? 'Last backup' : 'Last updated'), h('div', { class: 'b' }, when(s.last)), h('div', { role: 'status', class: s.error || (!s.ready) ? 'warn' : w && !s.busy ? 'amber' : 'soft' }, line),
+    s.busy && s.progress != null && h('div', { class: 'bar', role: 'progressbar', 'aria-label': 'Backup', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': s.progress }, h('div', null, h('i', { style: { width: s.progress + '%' } })), h('b', null, s.progress + '%')),
     s.ready ? btn(laptop ? 'Back up to GitHub' : 'Update now', safely(async () => { await store.backup(); toast(laptop ? 'Backed up to GitHub' : 'Up to date'); }), '', { disabled: s.busy }) : btn('Connect', () => go('settings')));
 }
 const paintBackup = () => { document.getElementById('backup')?.replaceWith(backupBox()); };
@@ -56,7 +60,7 @@ const head = (title, ...more) => h('div', { class: 'row sp' }, h('div', { id: 't
 /* ================= today ================= */
 function todayPage() {
   const next = cal.nextClass(), who = next ? L.studentsIn(next.title, students()) : [], folders = [...new Set(who.map((id) => store.data.students[id]?.folder).filter(Boolean))];
-  const lines = folders.map((f) => { const n = S.notes[f]; if (!n) { load(f); return null; } const w = L.lessons(n); return w.list.length ? nice(f) + ': ' + w.where : null; }).filter(Boolean);
+  const lines = folders.map((f) => { const n = S.notes[f]; if (!n) { load(f); return null; } const w = lessonsOf(f, n); return w.list.length ? nice(f) + ': ' + w.where : null; }).filter(Boolean);
   const owe = L.feeRows(store.data, today()).filter((r) => r.due > 0 && who.includes(r.student.id)).map((r) => 'Ask ' + r.student.name + ' for ' + L.rs(r.due));
   return [h('div', { class: 'row sp' }, h('div', { id: 'top' }, h('h1', null, L.longDate(today()))), searchBox()),
     h('section', { class: 'next' }, h('div', { class: 'grow', style: { flexBasis: '300px' } }, h('div', { style: { color: '#cfe8db' } }, next ? 'Next class, ' + L.longDate(next.start.slice(0, 10)) + ', ' + cal.times(next) : 'Next class'), h('h2', null, next ? next.title : 'No classes coming up in your calendar'), [...lines, ...owe].map((x) => h('div', null, x))),
@@ -64,19 +68,24 @@ function todayPage() {
     cal.view(), tasks()];
 }
 function classDone(e) { const who = L.studentsIn(e.title, students()); S.form = { who, date: e.start.slice(0, 10), start: e.allDay ? '' : e.start.slice(11, 16), end: e.allDay ? '' : e.end.slice(11, 16) }; go('fees'); }
+const allTasks = () => L.live(store.data.tasks).sort((a, b) => (a.done ? 1 : 0) - (b.done ? 1 : 0) || (a.made || 0) - (b.made || 0));
+const addTask = (text, more = {}) => store.change({ tasks: { [L.newId()]: { text, done: false, made: Date.now(), ...more } } });
+const taskRow = (t, tag) => h('div', { class: 'task' + (t.done ? ' done' : '') }, h('label', null, h('input', { type: 'checkbox', checked: t.done, onchange: () => store.change({ tasks: { [t.id]: { done: !t.done } } }) }), h('span', null, t.text, tag && t.folder && h('span', { class: 'soft small' }, '  ' + nice(t.folder)))), h('button', { type: 'button', class: 'icon', 'aria-label': 'Remove task: ' + t.text, onclick: () => store.change({ tasks: { [t.id]: { del: true } } }) }, icon('x', 18)));
+function taskInput(id, label, list, more) {
+  const input = h('input', { type: 'text', id, placeholder: label, 'aria-label': label, onkeydown: (e) => { if (e.key === 'Enter') enter(); } });
+  const enter = () => { const t = input.value.trim(); if (!t) return input.focus(); if (list.some((x) => x.text.toLowerCase() === t.toLowerCase())) return toast('That is already here'); input.value = ''; addTask(t, more); document.getElementById(id)?.focus(); };
+  return h('div', { class: 'row nowrap' }, input, btn('Add', enter));
+}
 function tasks() {
-  const list = L.live(store.data.tasks).sort((a, b) => (a.done ? 1 : 0) - (b.done ? 1 : 0) || (a.made || 0) - (b.made || 0)), has = (t) => list.some((x) => x.text.toLowerCase() === t.toLowerCase());
-  const add = (text) => store.change({ tasks: { [L.newId()]: { text, done: false, made: Date.now() } } });
-  const input = h('input', { type: 'text', id: 'newtask', placeholder: 'Write a task', 'aria-label': 'New task', onkeydown: (e) => { if (e.key === 'Enter') enter(); } });
-  const enter = () => { const t = input.value.trim(); if (!t) return input.focus(); if (has(t)) return toast('That task is already here'); input.value = ''; add(t); document.getElementById('newtask')?.focus(); };
+  const list = allTasks(), has = (t) => list.some((x) => x.text.toLowerCase() === t.toLowerCase()), add = (t) => addTask(t);
   const ideas = [];
   for (const r of L.feeRows(store.data, today())) if (r.due > 0) ideas.push({ text: 'Ask ' + r.student.name + ' for ' + L.rs(r.due) + ' (' + r.student.subject + ')' });
   for (const s of active()) if (!s.folder) ideas.push({ text: 'Make a notes folder for ' + s.name + ' (' + s.subject + ')' });
   const missed = cal.events.filter((e) => cal.isClass(e) && !e.allDay && e.start.slice(0, 10) >= L.addDays(today(), -14) && e.end < L.iso(new Date()) + 'T' + L.hhmm(new Date().getHours() * 60 + new Date().getMinutes()))
     .map((e) => ({ e, who: L.studentsIn(e.title, active()) })).filter((x) => x.who.length && !L.live(store.data.classes).some((c) => c.date === x.e.start.slice(0, 10) && x.who.some((w) => c.who.includes(w))));
   return h('section', { class: 'col' }, h('h2', null, 'To sort out'), h('div', { class: 'row', style: { alignItems: 'flex-start', gap: '16px 28px' } },
-    h('div', { class: 'col', style: { flex: '3 1 300px', minWidth: 0, gap: '8px' } }, list.map((t) => h('div', { class: 'task' + (t.done ? ' done' : '') }, h('label', null, h('input', { type: 'checkbox', checked: t.done, onchange: () => store.change({ tasks: { [t.id]: { done: !t.done } } }) }), h('span', null, t.text)), h('button', { type: 'button', class: 'icon', 'aria-label': 'Remove task: ' + t.text, onclick: () => store.change({ tasks: { [t.id]: { del: true } } }) }, icon('x', 18)))),
-      h('div', { class: 'row nowrap' }, input, btn('Add task', enter))),
+    h('div', { class: 'col', style: { flex: '3 1 300px', minWidth: 0, gap: '8px' } }, list.map((t) => taskRow(t, true)),
+      taskInput('newtask', 'Write a task', list)),
     h('div', { style: { flex: '2 1 280px', minWidth: 0 } }, missed.length > 0 && [h('h3', null, 'In your calendar, not added yet'), missed.slice(-5).map((x) => h('div', { class: 'file' }, h('div', { class: 'grow' }, x.e.title, h('div', { class: 'soft small' }, L.longDate(x.e.start.slice(0, 10)) + ', ' + cal.times(x.e))), btn('Add', () => classDone(x.e), 'bare', { 'aria-label': 'Add class: ' + x.e.title })))],
       ideas.filter((i) => !has(i.text)).length > 0 && [h('h3', { style: { marginTop: missed.length ? '16px' : 0 } }, 'Suggested for you'), ideas.filter((i) => !has(i.text)).slice(0, 5).map((i) => h('div', { class: 'file' }, h('div', { class: 'grow' }, i.text), btn('Add', () => add(i.text), 'bare', { 'aria-label': 'Add task: ' + i.text })))])));
 }
@@ -99,7 +108,7 @@ async function load(folder, quiet) {
   loading[folder] ||= store.notes(folder).then((n) => { S.notes[folder] = n; }).catch((e) => { S.notes[folder] = {}; toast(e.message); }).finally(() => { delete loading[folder]; if (!quiet) paint(); });
   await loading[folder]; return S.notes[folder];
 }
-function pickClass(f) { if (S.cls !== f) { S.cls = f; localStorage.cls = f; S.path = ''; S.edit = null; S.tab = 'Notes'; } }
+function pickClass(f) { if (S.cls !== f) { S.cls = f; localStorage.cls = f; S.path = ''; S.edit = null; } S.tab = 'Overview'; }
 function current() { const fs = store.folders(); if (!fs.includes(S.cls)) S.cls = fs[0] || ''; return S.cls; }
 function openNote(folder, path, i, tab = 'Notes') { pickClass(folder); S.path = path; S.sec = i; S.pageNo = 0; S.tab = tab; S.open[path] = true; if (page() !== 'notes') go('notes'); else { paint(); scrollTo(0, 0); } }
 async function saveNote(path, make) {
@@ -115,53 +124,82 @@ async function mark(path, i, headName, on) {
 }
 const tick = async (path, list, on) => { const n = path.split('/').pop(); const wait = saveNote(path, (t) => list.reduce((x, i) => L.setTaught(x, i, on, n), t)); paint(); await wait; };
 
+const lessonsOf = (f, files = S.notes[f]) => L.lessons(files, store.data.plans?.[f]);
+// Move a lesson to another term, or up and down inside its term.
+function moveLesson(f, l, term, step = 0) {
+  const all = lessonsOf(f), terms = store.data.plans[f].terms.map((t, i) => ({ ...t, files: all.list.filter((x) => x.term === i).map((x) => x.path) }));
+  if (step) { const a = terms[l.term].files, i = a.indexOf(l.path), j = i + step; if (j < 0 || j >= a.length || all.list.find((x) => x.path === a[j]).plan) return; [a[i], a[j]] = [a[j], a[i]]; }
+  else { terms[l.term].files = terms[l.term].files.filter((p) => p !== l.path); terms[term].files.push(l.path); S.folds[f + term] = true; }
+  store.change({ plans: { [f]: { terms } } }).then(paint, (e) => toast(e.message)); paint();
+}
+function termTools(f, l) {
+  const terms = store.data.plans?.[f]?.terms; if (!terms?.length) return null; const s = h('select', { 'aria-label': 'Term for ' + l.name, onchange: (e) => moveLesson(f, l, Number(e.target.value)) }, terms.map((t, i) => h('option', { value: i }, t.name))); s.value = l.term;
+  return h('div', { class: 'row nowrap', style: { gap: '4px', padding: '4px 0' } }, s, h('button', { type: 'button', class: 'icon', title: 'Teach earlier', 'aria-label': 'Move ' + l.name + ' up', onclick: () => moveLesson(f, l, l.term, -1) }, '↑'), h('button', { type: 'button', class: 'icon', title: 'Teach later', 'aria-label': 'Move ' + l.name + ' down', onclick: () => moveLesson(f, l, l.term, 1) }, '↓'));
+}
 function lessonList() {
   const f = current(); if (!f) return null; if (!S.notes[f]) { load(f); return h('div', { class: 'grp' }, 'Opening notes'); }
-  const all = L.lessons(S.notes[f]), out = [h('div', { style: { padding: '12px 0 4px' } }, field('Class', (() => { const s = h('select', { onchange: (e) => { pickClass(e.target.value); paint(); } }, store.folders().map((x) => h('option', { value: x }, nice(x)))); s.value = f; return s; })()))];
+  const all = lessonsOf(f), out = [h('div', { style: { padding: '12px 0 4px' } }, field('Class', (() => { const s = h('select', { onchange: (e) => { pickClass(e.target.value); paint(); } }, store.folders().map((x) => h('option', { value: x }, nice(x)))); s.value = f; return s; })()))];
   let group = null; if (!S.path && all.current) { S.path = (all.stopped || all.current).path; S.sec = all.stopped ? all.stopped.marked.i : all.next.i; S.open[S.path] = true; }
   if (!all.list.length) out.push(h('div', { class: 'grp' }, 'No notes in 3-notes yet. Make them in the class chat, then press Refresh.'));
-  for (const l of all.list) {
-    if (l.group !== group) { group = l.group; if (group) out.push(h('div', { class: 'grp' }, group)); }
+  const terms = store.data.plans?.[f]?.terms, isOpen = (i) => S.folds[f + i] ?? (all.current ? all.current.term === i : true), heads = new Set();
+  const termHead = (i) => { const ls = all.list.filter((x) => x.term === i && !x.plan), n = ls.filter((x) => x.done).length; heads.add(i); out.push(h('button', { type: 'button', class: 'term' + (isOpen(i) ? ' open' : ''), 'aria-expanded': String(isOpen(i)), onclick: () => { S.folds[f + i] = !isOpen(i); paint(); } }, icon('chev', 16), h('span', { class: 'grow' }, terms[i].name), h('small', { class: ls.length && n === ls.length ? 'lit' : 'soft' }, !ls.length ? 'Not set yet' : n === ls.length ? 'Done' : n + ' of ' + ls.length + ' done'))); };
+  for (const l of [...all.list, null]) {
+    if (terms) for (let i = 0; i <= (l ? l.term : terms.length - 1); i++) if (!heads.has(i)) termHead(i);
+    if (!l) break;
+    if (terms) { if (!isOpen(l.term)) continue; } else if (l.group !== group) { group = l.group; if (group) out.push(h('div', { class: 'grp' }, group)); }
     const open = !!S.open[l.path], now = l === all.current, state = l.done ? 'Done' : l.partly ? 'Partly done' : now ? 'Next' : '';
     if (l.plan) { out.push(h('button', { type: 'button', class: 'les' + (S.path === l.path ? ' now' : ''), onclick: () => { openNote(f, l.path, 0); closeDrawer(); paint(); } }, h('span', { class: 'grow', style: { paddingLeft: '24px' } }, 'Lesson plan'))); continue; }
     const row = (s) => { const here = !!s.mark, shown = S.path === l.path && S.sec === s.i && S.tab === 'Notes', next = !here && now && s === all.next && !all.stopped;
       return h('div', { class: 'pt' + (here ? ' here' : shown ? ' shown' : '') + (shown ? ' shown' : '') }, s.extra ? h('span', { style: { width: '38px' } }) : h('label', null, h('input', { type: 'checkbox', checked: s.taught, 'aria-label': 'Taught: ' + s.title, onchange: () => tick(l.path, [s.i], !s.taught) })),
-        h('button', { type: 'button', class: 't', onclick: () => { closeDrawer(); openNote(f, l.path, s.i); } }, h('span', { class: s.extra && 'soft' }, s.title), here ? h('small', { class: 'amber' }, 'Stopped here' + (s.mark.head ? ': ' + s.mark.head : '')) : next && h('small', { class: 'lit' }, 'Next')),
+        h('button', { type: 'button', class: 't', onclick: () => { closeDrawer(); openNote(f, l.path, s.i); } }, h('span', { class: s.extra && 'soft' }, s.title), s.covered && h('small', { class: 'soft' }, 'Taught in ' + s.covered), here ? h('small', { class: 'amber' }, 'Stopped here' + (s.mark.head ? ': ' + s.mark.head : '')) : next && h('small', { class: 'lit' }, 'Next')),
         h('button', { type: 'button', class: 'icon', style: { width: '38px', color: here ? 'var(--amber)' : '' }, 'aria-pressed': String(here), 'aria-label': 'Bookmark: stopped at ' + s.title, onclick: () => mark(l.path, s.i, '', !here) }, icon('mark', 17, here))); };
     out.push(h('div', null, h('button', { type: 'button', class: 'les' + (now ? ' now' : '') + (open ? ' open' : ''), 'aria-expanded': String(open), onclick: () => { S.open[l.path] = !open; paint(); } }, icon('chev', 16), h('span', { class: 'grow' }, l.name, state && h('small', { class: l.partly ? 'amber' : '' }, state))),
-      open && h('div', { style: { padding: '2px 0 8px 6px' } }, l.note.sections.map(row), btn(l.done ? 'Mark lesson not done' : 'Mark whole lesson done', () => tick(l.path, l.parts.map((s) => s.i), !l.done), 'bare small'))));
+      open && h('div', { style: { padding: '2px 0 8px 6px' } }, l.note.sections.map(row), termTools(f, l), btn(l.done ? 'Mark lesson not done' : 'Mark whole lesson done', () => tick(l.path, l.parts.map((s) => s.i), !l.done), 'bare small'))));
   }
   return out;
 }
 function notesPage() {
   const f = current(); if (!f) return [head('Notes and lessons'), h('p', null, laptop ? 'No class folders found in ' + store.settings.root : 'No classes here yet. Connect in Settings, or press Update now.')];
   if (!S.notes[f]) { load(f); return head(nice(f)); }
-  const all = L.lessons(S.notes[f]), who = students().filter((s) => s.folder === f).map((s) => s.name);
-  const tabs = ['Notes', 'Books', 'Revision papers', 'Class log'];
+  const all = lessonsOf(f), who = students().filter((s) => s.folder === f).map((s) => s.name);
+  const tabs = ['Overview', 'Notes', 'Books', 'Revision papers', 'Class log'];
   return [h('div', { class: 'row sp end' }, h('div', null, h('div', { id: 'top' }, h('h1', null, nice(f))), h('div', { class: 'soft' }, [who.join(' and '), all.where].filter(Boolean).join('. '))),
     h('div', { class: 'seg' }, tabs.map((t) => h('button', { type: 'button', 'aria-pressed': String(S.tab === t), onclick: () => { S.tab = t; paint(); } }, t)))),
-  S.tab === 'Notes' ? noteView(f) : S.tab === 'Books' ? filesView(f, (p) => !/\/(images|4-revision)\//.test(p) && p.split('/').length > 2 && !/\.md$/i.test(p), '2-resources', 'No books or files yet.') : S.tab === 'Revision papers' ? filesView(f, (p) => p.startsWith(f + '/4-revision/'), '4-revision', 'No revision papers yet. Papers saved in the 4-revision folder show here with their answer sheets.') : logView(f)];
+  S.tab === 'Overview' ? overview(f, all) : S.tab === 'Notes' ? noteView(f) : S.tab === 'Books' ? filesView(f, (p) => !/\/(images|4-revision)\//.test(p) && p.split('/').length > 2 && !/\.md$/i.test(p), '2-resources', 'No books or files yet.') : S.tab === 'Revision papers' ? filesView(f, (p) => p.startsWith(f + '/4-revision/'), '4-revision', 'No revision papers yet. Papers saved in the 4-revision folder show here with their answer sheets.') : logView(f)];
 }
 const zoom = (src, alt) => { const z = h('div', { class: 'zoom', role: 'dialog', 'aria-label': alt || 'Picture', onclick: () => z.remove() }, h('img', { src, alt: alt || '' }), h('button', { type: 'button', class: 'icon', 'aria-label': 'Close' }, icon('x'))); document.body.append(z); z.querySelector('button').focus(); z.onkeydown = (e) => { if (e.key === 'Escape') z.remove(); }; };
 
+const findPicture = (note, src, files) => { const p = resolve(note, decodeURI(src), files); return p && files.has(p) ? p : null; };
+// The bar between the note and the book pages: drag it, use the arrow keys, or double-click to reset.
+function splitPair(left, right) {
+  const start = 55, clamp = (n) => Math.min(75, Math.max(25, n)); let at = clamp(Number(localStorage.split) || start);
+  const set = (n, keep) => { at = clamp(n); pair.style.setProperty('--left', at + '%'); bar.setAttribute('aria-valuenow', Math.round(at)); if (keep) try { localStorage.split = at; } catch {} };
+  const bar = h('div', { class: 'split', role: 'separator', tabindex: 0, id: 'split', 'aria-orientation': 'vertical', 'aria-label': 'Resize the note and the book pages', 'aria-valuemin': 25, 'aria-valuemax': 75, title: 'Drag to resize. Double-click to reset.',
+    onpointerdown: (e) => { if (e.button) return; e.preventDefault(); bar.setPointerCapture(e.pointerId); pair.classList.add('moving'); },
+    onpointermove: (e) => { if (!pair.classList.contains('moving')) return; const r = pair.getBoundingClientRect(); set(((e.clientX - r.left) / r.width) * 100); },
+    onpointerup: () => stop(), onpointercancel: () => stop(), onlostpointercapture: () => stop(), ondblclick: () => set(start, true),
+    onkeydown: (e) => { const d = { ArrowLeft: -3, ArrowRight: 3 }[e.key]; if (d) { e.preventDefault(); set(at + d, true); } else if (e.key === 'Home') { e.preventDefault(); set(start, true); } } }, h('i'));
+  const stop = () => { if (pair.classList.contains('moving')) { pair.classList.remove('moving'); set(at, true); } };
+  const pair = h('div', { class: 'pair can-split' }, left, bar, right); set(at); return pair;
+}
 function noteView(f) {
-  const all = L.lessons(S.notes[f]); if (!S.path || !S.notes[f][S.path]) { if (!all.list.length) return h('div', { class: 'card' }, 'No notes yet for this class.'); if (!S.path) lessonList(); if (!S.notes[f][S.path]) { S.path = all.list[0].path; S.sec = 0; } }
+  const all = lessonsOf(f); if (!S.path || !S.notes[f][S.path]) { if (!all.list.length) return h('div', { class: 'card' }, 'No notes yet for this class.'); if (!S.path) lessonList(); if (!S.notes[f][S.path]) { S.path = all.list[0].path; S.sec = 0; } }
   const path = S.path, name = path.split('/').pop(), text = S.notes[f][path], note = L.parseNote(text, name), sec = note.sections[S.sec] || note.sections[S.sec = 0];
   const body = L.sectionText(text, sec.i, name), { pages, rest } = bookPages(sec.start >= 0 ? body.split('\n').slice(1).join('\n') : body), here = !!sec.mark, files = new Set(store.files.map((x) => x.path));
   const wiki = (t) => { let [file, sub] = t.split('#'); const to = file ? Object.keys(S.notes[f]).find((p) => p.split('/').pop().replace(/\.md$/, '').toLowerCase() === file.split('/').pop().toLowerCase()) : path; if (!to) return toast('That note was not found'); const n = L.parseNote(S.notes[f][to], to.split('/').pop()), s = sub && n.sections.find((x) => x.title.toLowerCase() === sub.toLowerCase()); openNote(f, to, s ? s.i : 0); };
   const k = note.sections.indexOf(sec), step = (d) => { const s = note.sections[k + d]; return s && btn([d < 0 && icon('left', 16), h('span', null, s.title), d > 0 && icon('right', 16)], () => openNote(f, path, s.i), 'small'); };
   const art = h('article', { class: 'card' }, h('div', { class: 'row sp' }, h('h2', { style: { fontSize: '23px' } }, sec.title), h('div', { class: 'row', style: { gap: '8px' } },
       S.edit ? null : btn(here ? 'Remove bookmark' : 'Bookmark here', () => mark(path, sec.i, '', !here), here ? 'on' : ''), S.edit ? btn('Done', closeEdit, 'go') : btn('Edit', () => { S.edit = { path, i: sec.i, whole: false, text: body, state: '' }; paint(); }),
-      laptop && !S.edit && h('a', { class: 'btn', href: 'obsidian://open?path=' + encodeURIComponent(store.settings.root + '\\' + path.replace(/\//g, '\\')) }, 'Open in Obsidian'))),
+      laptop && !S.edit && btn('Open in Obsidian', safely(() => obsidian(path))))),
     h('div', { class: 'soft small', id: 'savestate', role: 'status' }, S.edit ? S.edit.state || 'This is the same file Obsidian uses. It saves as you type.' : name),
     S.edit ? editor() : [!sec.extra && !L.parseNote(text, name).sections.every((s) => s.start < 0) && h('label', { class: 'row', style: { minHeight: '44px', fontWeight: 700, cursor: 'pointer' } }, h('input', { type: 'checkbox', checked: sec.taught, onchange: () => tick(path, [sec.i], !sec.taught) }), 'Taught'),
       render(rest, { path, files, store, zoom, mark: sec.mark, onWiki: wiki, onMark: (hd) => mark(path, sec.i, hd, !(sec.mark && sec.mark.head === hd)), onTick: (line) => saveNote(path, (t) => L.toggleBox(t, sec.i, line + (sec.start >= 0 ? 1 : 0), name)) }),
       h('div', { class: 'row sp', style: { marginTop: '24px' } }, step(-1) || h('span'), step(1))]);
-  if (!pages.length) return h('div', { class: 'pair' }, art);
-  S.pageNo = Math.min(S.pageNo, pages.length - 1); const src = pages[S.pageNo], num = Number((/p0*(\d+)\.\w+$/.exec(src) || [])[1]);
-  const aside = h('aside', { class: 'card book' }, h('header', null, h('b', null, 'Book page ' + (num || S.pageNo + 1), h('span', { class: 'soft', style: { fontWeight: 400 } }, '  ' + (S.pageNo + 1) + ' of ' + pages.length)), h('div', { class: 'row nowrap', style: { gap: 0 } }, h('button', { type: 'button', class: 'icon', 'aria-label': 'Previous page', disabled: !S.pageNo, onclick: () => { S.pageNo--; paint(); } }, icon('left')), h('button', { type: 'button', class: 'icon', 'aria-label': 'Next page', disabled: S.pageNo >= pages.length - 1, onclick: () => { S.pageNo++; paint(); } }, icon('right')))),
-    h('div', { class: 'pg' }, h('img', { 'data-src': decodeURI(src), alt: 'Book page ' + (num || S.pageNo + 1) })));
-  pictures(aside, path, files, store, zoom); return h('div', { class: 'pair' }, art, aside);
+  const pics = pages.map((p) => ({ path: findPicture(path, p, files), num: Number((/p0*(\d+)\.\w+$/.exec(p) || [])[1]) })).filter((p) => p.path);
+  if (!pics.length) return h('div', { class: 'pair' }, art);
+  const nums = pics.map((p) => p.num).filter(Boolean), label = nums.length ? 'Book page ' + nums[0] + (nums.length > 1 ? ' to ' + nums.at(-1) : '') : 'Book pages', show = () => reader().open('s:' + path + '#' + sec.i + ':' + pics.length, label, pics);
+  if (innerWidth <= 1050) return h('div', { class: 'col' }, h('div', null, btn(label, () => { reader(); S.read = { kind: 'full' }; paint(); show(); reader().full(true); }, 'go')), art, S.read?.kind === 'full' && slot());
+  show(); return splitPair(art, h('aside', null, slot()));
 }
 function editor() {
   const E = S.edit, box = h('textarea', { class: 'edit', id: 'editbox', value: E.text, spellcheck: 'false', 'aria-label': 'Note text' });
@@ -191,19 +229,68 @@ async function saveEdit() {
 }
 async function closeEdit() { await saveEdit(); S.edit = null; paint(); }
 
+async function obsidian(path) {
+  const r = await store.api('POST', 'obsidian', { path }); if (r.url) location.href = r.url; if (r.known) return;
+  dialog('Add this folder to Obsidian once', h('div', { class: 'col' }, h('p', null, 'Obsidian does not know your My Classes folder yet, so it cannot open these notes.'), h('ol', { class: 'steps' },
+    h('li', null, h('div', null, 'Copy the folder address.', btn('Copy the address', async () => { await navigator.clipboard.writeText(r.root); toast('Copied'); }))),
+    h('li', null, h('div', null, 'In Obsidian, click the vault name at the bottom left, then Manage vaults.')),
+    h('li', null, h('div', null, 'Next to “Open folder as vault” press Open, paste the address at the top, press Enter, then Select folder.')),
+    h('li', null, h('div', null, 'Come back here and press Open in Obsidian again.')))));
+}
+// One reader for everything. It lives in one place and is moved, never made again, so nothing reloads while you draw.
+let theReader, park; const slot = () => h('div', { class: 'slot' });
+const reader = () => (theReader ||= makeReader(store, { onFullEnd: () => { if (S.read?.kind === 'full') S.read = null; if (S.wait) S.wait = false; paint(); } }));
+function placeReader() {
+  if (!theReader) return; if (!park) { park = h('div', { id: 'park', 'aria-hidden': 'true' }); document.body.append(park); }
+  const to = root.querySelector('.slot') || park, el = theReader.el; if (el.parentNode === to) return;
+  if (el.isConnected && to.moveBefore) to.moveBefore(el, null); else to.append(el);
+}
+function showPdf(path) {
+  reader();
+  document.querySelectorAll('dialog').forEach((d) => d.close()); const f = path.split('/')[0], small = innerWidth <= 1050, name = path.split('/').pop();
+  pickClass(f); S.tab = path.startsWith(f + '/4-revision/') ? 'Revision papers' : 'Books'; S.read = { kind: small ? 'full' : 'pdf', path }; if (page() !== 'notes') go('notes'); else paint();
+  reader().open('p:' + path, name, [{ path }], { buttons: small ? [] : [laptop && btn('Open in PDF app', safely(() => store.api('POST', 'open', { path })), 'small'), btn('Close', () => { theReader.flush(); S.read = null; paint(); }, 'small')].filter(Boolean) });
+  if (small) reader().full(true); else setTimeout(() => theReader.el.scrollIntoView({ block: 'start' }), 60);
+}
+function nextFor(f) {
+  const now = L.iso(new Date()) + 'T' + L.hhmm(new Date().getHours() * 60 + new Date().getMinutes()), ids = students().filter((s) => s.folder === f).map((s) => s.id);
+  return cal.events.filter((e) => cal.isClass(e) && !e.allDay && e.end > now && L.studentsIn(e.title, students()).some((i) => ids.includes(i))).sort((a, b) => a.start.localeCompare(b.start))[0];
+}
+function readLog(f) {
+  const path = f + '/progress.md'; if (S.log?.path !== path) { S.log = { path, text: null }; store.read(path).then((t) => { S.log = { path, text: t }; paint(); }).catch(() => { S.log = { path, text: '' }; paint(); }); } return S.log.text;
+}
+function overview(f, all) {
+  const e = nextFor(f), last = L.lastLog(readLog(f)), mine = allTasks().filter((t) => t.folder === f), plan = store.data.plans?.[f] || {}, files = S.notes[f];
+  const ahead = all.list.filter((l) => !l.plan).flatMap((l) => l.parts.filter((s) => !s.taught || s.mark).map((s) => ({ l, s }))), start = Math.max(0, ahead.findIndex((x) => all.stopped ? x.s.mark : x.l === all.current)), teach = ahead.slice(start, start + 4);
+  const pagesOf = (x) => { const n = bookPages(L.sectionText(files[x.l.path], x.s.i, x.l.path.split('/').pop())).pages.map((p) => Number((/p0*(\d+)\.\w+$/.exec(p) || [])[1])).filter(Boolean); return n.length ? 'Book page ' + n[0] + (n.length > 1 ? ' to ' + n.at(-1) : '') : ''; };
+  const owe = L.feeRows(store.data, today()).filter((r) => r.due > 0 && r.student.folder === f);
+  const has = (t) => mine.some((x) => x.text === t), ideas = [teach[0] && 'Read through ' + teach[0].s.title + (pagesOf(teach[0]) ? ' (' + pagesOf(teach[0]).toLowerCase() + ')' : ''), last?.homework && 'Check homework: ' + last.homework, teach[0] && 'Make practice questions for ' + teach[0].s.title].filter((t) => t && !has(t));
+  const box = (kind, title, label) => { const list = mine.filter((t) => (t.kind || 'todo') === kind); return h('section', { class: 'card col', style: { flex: '1 1 300px', gap: '8px' } }, h('div', { class: 'row sp' }, h('h2', null, title), list.some((t) => t.done) && btn('Clear done', () => store.change({ tasks: Object.fromEntries(list.filter((t) => t.done).map((t) => [t.id, { del: true }])) }), 'bare small')), list.map((t) => taskRow(t)), taskInput('add-' + kind, label, list, { folder: f, kind }),
+    kind === 'prepare' && ideas.length > 0 && h('div', null, h('h3', { style: { marginTop: '10px' } }, 'Suggested'), ideas.map((t) => h('div', { class: 'file' }, h('div', { class: 'grow' }, t), btn('Add', () => addTask(t, { folder: f, kind }), 'bare', { 'aria-label': 'Add: ' + t }))))); };
+  let timer; const note = h('textarea', { id: 'plannote', class: 'plan', 'aria-label': 'Notes for the next class', placeholder: 'Anything to remember for the next class', value: plan.note || '', oninput: () => { said.textContent = 'Not saved yet'; clearTimeout(timer); timer = setTimeout(save, 700); }, onblur: () => save() });
+  const said = h('span', { class: 'soft small', role: 'status' }), save = async () => { clearTimeout(timer); if (note.value === (store.data.plans?.[f]?.note || '')) { said.textContent = ''; return; } await store.change({ plans: { [f]: { note: note.value } } }); said.textContent = 'Saved'; };
+  return h('div', { class: 'col' },
+    h('section', { class: 'next' }, h('div', { class: 'grow' }, h('div', { style: { color: '#cfe8db' } }, 'Next class'), h('h2', null, e ? L.longDate(e.start.slice(0, 10)) + ', ' + cal.times(e) : 'None in your calendar yet'), h('div', null, all.where), owe.map((r) => h('div', null, 'Ask ' + r.student.name + ' for ' + L.rs(r.due)))), e && h('div', { class: 'row' }, btn('Class done', () => classDone(e)))),
+    h('div', { class: 'row', style: { alignItems: 'stretch', gap: '20px' } },
+      h('section', { class: 'card', style: { flex: '1 1 300px' } }, h('h2', null, 'What to teach next'), teach.length ? teach.map((x) => h('div', { class: 'file' }, h('div', { class: 'grow' }, h('b', null, x.s.title), h('div', { class: 'soft small' }, [x.l.name, x.s.mark && 'Stopped here' + (x.s.mark.head ? ': ' + x.s.mark.head : ''), pagesOf(x)].filter(Boolean).join('. '))), btn('Open', () => openNote(f, x.l.path, x.s.i), '', { 'aria-label': 'Open ' + x.s.title }))) : h('p', { class: 'soft' }, all.list.length ? 'Every lesson is marked taught.' : 'No lesson notes yet. Write what to teach in the notes below.')),
+      h('section', { class: 'card', style: { flex: '1 1 300px' } }, h('h2', null, 'Last class'), last ? [h('p', null, h('b', null, last.date)), last.pages && h('p', null, 'Pages: ' + last.pages), last.did && h('p', null, 'Did: ' + last.did), last.homework && h('p', null, 'Homework: ' + last.homework)] : h('p', { class: 'soft' }, 'Nothing in the class log yet.'), btn('Write in the class log', () => { S.tab = 'Class log'; paint(); }, 'bare small'))),
+    h('div', { class: 'row', style: { alignItems: 'stretch', gap: '20px' } }, box('prepare', 'To prepare', 'Something to prepare'), box('todo', 'To do', 'Something to do')),
+    h('section', { class: 'card col' }, h('div', { class: 'row sp' }, h('h2', null, 'Notes for the next class'), said), note));
+}
 function fileRow(f) {
   const name = f.path.split('/').pop(), size = f.size > 1e6 ? Math.round(f.size / 1e6) + ' MB' : Math.max(1, Math.round((f.size || 0) / 1e3)) + ' KB', web = /\.(pdf|png|jpe?g|webp|gif|mp4|mp3)$/i.test(name);
-  const open = safely(async () => {
+  const pdf = /\.pdf$/i.test(name) && f.size < 6e7, open = safely(async () => {
+    if (pdf) return showPdf(f.path);
     if (laptop && !web) { await store.api('POST', 'open', { path: f.path }); return toast('Opening ' + name); }
     const w = web && laptop ? window.open('about:blank') : null; if (!laptop) toast('Opening ' + name, 60000); const u = await store.url(f.path); if (w) return void (w.location = u);
     document.querySelector('.toast')?.remove(); const a = h('a', { href: u, target: '_blank', ...(web ? {} : { download: name }) }); document.body.append(a); a.click(); a.remove();
   });
-  return h('div', { class: 'file' }, h('div', { class: 'grow' }, h('div', { class: 'b', style: { overflowWrap: 'anywhere' } }, name), h('div', { class: 'soft small' }, f.path.split('/').slice(1, -1).join(' / ') + (f.size ? ', ' + size : ''))), btn('Open', open));
+  return h('div', { class: 'file' }, h('div', { class: 'grow' }, h('div', { class: 'b', style: { overflowWrap: 'anywhere' } }, name), h('div', { class: 'soft small' }, f.path.split('/').slice(1, -1).join(' / ') + (f.size ? ', ' + size : ''))), btn(pdf ? 'Preview' : 'Open', open, '', { 'aria-label': (pdf ? 'Preview ' : 'Open ') + name }));
 }
 function filesView(f, keep, to, empty) {
   const list = store.under(f).filter((x) => keep(x.path)).sort((a, b) => L.byName(a.path, b.path)), folder = h('select', { 'aria-label': 'Save in' }, ['1-textbook', '1-workbook', '2-resources', '3-notes', '4-revision'].map((x) => h('option', { value: x }, x))); folder.value = to;
   const input = h('input', { type: 'file', multiple: true, hidden: true, onchange: safely(async () => { for (const x of input.files) { toast('Adding ' + x.name, 60000); await store.upload(f + '/' + folder.value + '/' + x.name.replace(/[\\/:*?"<>|]/g, '-'), x); } toast('Added'); await (laptop && store.refresh()); paint(); }) });
-  return h('section', { class: 'card' }, list.length ? list.map(fileRow) : h('p', { class: 'soft' }, empty), h('div', { class: 'row', style: { marginTop: '14px' } }, btn('Add files', () => input.click(), 'go'), h('span', { class: 'soft' }, 'to'), h('div', { style: { width: '170px' } }, folder), input, laptop && btn('Open the folder', safely(() => store.api('POST', 'open', { path: f })))));
+  return h('div', { class: 'col' }, S.read?.path && list.some((x) => x.path === S.read.path) && slot(), h('section', { class: 'card' }, list.length ? list.map(fileRow) : h('p', { class: 'soft' }, empty), h('div', { class: 'row', style: { marginTop: '14px' } }, btn('Add files', () => input.click(), 'go'), h('span', { class: 'soft' }, 'to'), h('div', { style: { width: '170px' } }, folder), input, laptop && btn('Open the folder', safely(() => store.api('POST', 'open', { path: f }))))));
 }
 function logForm(f, preset = {}) {
   const v = { date: L.longDate(preset.date || today()), pages: '', did: '', homework: '', book: '' };
@@ -215,7 +302,7 @@ async function addLog(folder, v) {
   await store.write(path, L.addToLog(was || '# Progress - ' + folder + '\n', v), was); delete S.log;
 }
 function logView(f) {
-  const path = f + '/progress.md', files = new Set(store.files.map((x) => x.path)); if (S.log?.path !== path) { S.log = { path, text: null }; store.read(path).then((t) => { S.log = { path, text: t }; paint(); }).catch(() => { S.log = { path, text: '' }; paint(); }); }
+  const path = f + '/progress.md', files = new Set(store.files.map((x) => x.path)); readLog(f);
   const form = logForm(f);
   return h('section', { class: 'col' }, h('div', { class: 'card col' }, h('h2', null, 'Add today’s class'), form.el, h('div', null, btn('Add to the log', safely(async () => { if (!form.v.pages && !form.v.did) return toast('Write the pages or what you did'); await addLog(f, form.v); toast('Added to the class log'); paint(); }), 'go'))),
     S.log.text ? h('div', { class: 'card' }, render(S.log.text.replace(/^# .*\n/, ''), { path, files, store, zoom, onMark: () => {}, onWiki: () => {}, onTick: () => {} })) : null);
@@ -302,7 +389,7 @@ function laptopSettings() {
       h('li', null, h('div', null, h('b', null, 'Put the phone app online'), h('span', { class: 'soft' }, 'Only the app goes in the public repository, never your notes or students.'), btn(s.phoneUrl ? 'Upload it again' : 'Upload the phone app', safely(async () => { toast('Uploading', 60000); const r = await store.api('POST', 'phone', {}); store.settings.phoneUrl = r.url; paint(); r.pages ? toast('Done. The page is ready in about two minutes.', 8000) : dialog('One more step on GitHub', h('div', { class: 'col' }, h('p', null, 'Under “Branch” choose main and /docs, then Save. The page is ready about two minutes later.'), h('div', null, out(r.pagesSettings, 'Open the page settings')))); }), 'go'))),
       h('li', null, h('div', null, h('b', null, 'Open it on your phone'), s.phoneUrl ? h('span', null, 'In Chrome on the phone, open ', h('b', { class: 'lit' }, s.phoneUrl), ' and choose Add to Home screen from the menu.') : h('span', { class: 'soft' }, 'The address shows here after the upload.'))),
       h('li', null, h('div', null, h('b', null, 'Scan to connect'), h('span', { class: 'soft' }, 'In the phone app press “Scan the code” and point it here. Don’t share this code: it opens your notes.'), btn('Show the code', safely(async () => { const p = await store.api('GET', 'pair'); if (!window.qrcode) await new Promise((r) => { const x = h('script', { src: 'vendor/qrcode.js' }); x.onload = r; document.head.append(x); }); const q = window.qrcode(0, 'M'); q.addData(JSON.stringify(p)); q.make(); const box = h('div', { id: 'qr' }); box.innerHTML = q.createSvgTag({ cellSize: 4, margin: 12, scalable: true }); dialog('Scan with the phone app', h('div', { class: 'col' }, box, btn('Copy as text instead', async () => { await navigator.clipboard.writeText(JSON.stringify(p)); toast('Copied. Paste it in the phone app.'); }))); })))))),
-    h('section', { class: 'card col' }, h('h2', null, 'This laptop'), h('p', { class: 'soft' }, 'Notes folder: ' + s.root), s.windows && h('label', { class: 'row nowrap' }, h('input', { type: 'checkbox', checked: s.autostart, onchange: safely(async (e) => { store.settings = await store.api('POST', 'autostart', { on: e.target.checked }); toast(store.settings.autostart ? 'On. Changes in Obsidian are backed up even when this window is closed.' : 'Off'); paint(); }) }), 'Start with Windows, so changes in Obsidian are always backed up'))];
+    h('section', { class: 'card col' }, h('h2', null, 'This laptop'), h('p', null, 'The app reads your classes from this folder: ', h('b', null, s.root)), h('p', { class: 'soft' }, 'If you turn on the box below, the app opens quietly when the laptop starts. It keeps running near the clock after you close the window, so changes made in Obsidian and on your phone are always saved.'), s.windows && h('label', { class: 'row nowrap' }, h('input', { type: 'checkbox', checked: s.autostart, onchange: safely(async (e) => { store.settings = await store.api('POST', 'autostart', { on: e.target.checked }); toast(store.settings.autostart ? 'On. Changes in Obsidian are backed up even when this window is closed.' : 'Off'); paint(); }) }), 'Start with Windows and keep backing up'))];
 }
 function phoneSettings() {
   if (store.status.ready) return [h('section', { class: 'card col' }, h('h2', null, 'Connected'), h('p', null, 'Notes come from ' + store.settings.o + '/' + store.settings.r + '. ' + (store.calendarOn ? 'Google Calendar is connected.' : 'Google Calendar is not connected on the laptop yet. Connect it there, then scan the code again.')), h('div', { class: 'row' }, btn('Scan the code again', connect), btn('Disconnect this phone', async () => { if (await ask('Disconnect this phone?', store.status.waiting ? 'Some changes have not been sent yet. They will be lost.' : 'Your notes stay on the laptop and GitHub. The copy on this phone is removed.', 'Disconnect')) { await store.forget(); location.reload(); } }, 'bad'))),
@@ -322,7 +409,7 @@ async function connect() {
 
 /* ================= start ================= */
 store.addEventListener('status', paintBackup);
-store.addEventListener('data', () => { if (page() !== 'notes' && page() !== 'settings') paint(); });
+store.addEventListener('data', () => { if ((page() !== 'notes' && page() !== 'settings') || (page() === 'notes' && S.tab === 'Overview' && document.activeElement?.id !== 'plannote')) paint(); });
 store.addEventListener('files', async (e) => {
   const folders = new Set((e.detail || []).map((p) => p.split('/')[0]));
   for (const f of folders) if (S.notes[f]) { const n = await store.notes(f).catch(() => null); if (n) S.notes[f] = n; }

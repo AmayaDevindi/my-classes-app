@@ -19,3 +19,11 @@ test('a repository that already has a README works, and files over 95 MB are lef
   put(p('w2/n.md'), 'n'); const f = fs.openSync(p('w2/big book.pdf'), 'w'); fs.ftruncateSync(f, 96 * 1024 * 1024); fs.closeSync(f);
   const b = new Backup({ work: p('w2'), dir: p('l2/g'), remote: p('r2.git') }), r = await b.sync(); assert.deepEqual(r.big, ['big book.pdf']); assert.ok(fs.existsSync(p('w2/README.md'))); assert.equal(await b.waiting(), 0); assert.match(git(p('r2.git'), 'ls-tree', '--name-only', 'main'), /n\.md/);
 });
+test('slow internet: an old big part is split, one file that is too slow is left out, the rest arrives', async () => {
+  git(T, 'init', '-q', '--bare', '-b', 'main', 'r3.git'); const mb = (n) => Buffer.alloc(n * 1024 * 1024, 7);
+  for (let i = 0; i < 5; i++) { const x = mb(3); x[0] = i; fs.mkdirSync(p('w3/pics'), { recursive: true }); fs.writeFileSync(p('w3/pics/' + i + '.jpg'), x); } fs.writeFileSync(p('w3/huge.pdf'), mb(30)); put(p('w3/n.md'), 'n');
+  const b = new Backup({ work: p('w3'), dir: p('l3/g'), remote: p('r3.git') }); b.pause = 1; const seen = []; b.onState = (m, n) => seen.push(n); let allow = false; const real = b.git.bind(b);
+  b.git = async (a, o) => { if (a[0] === 'push') { const names = await real(['log', '--name-only', '--format=', ...((await b.hasRef('refs/remotes/origin/main')) ? ['origin/main..HEAD'] : ['HEAD'])]); if (!allow || names.includes('huge.pdf')) throw new Error('error: RPC failed; HTTP 408 curl 22'); } return real(a, o); };
+  await assert.rejects(b.sync()); allow = true; const r = await b.sync(); assert.deepEqual(r.big, ['huge.pdf']); assert.ok(seen.length > 2 && seen.every((n) => n >= 0 && n < 100)); assert.equal(await b.waiting(), 0);
+  assert.equal(git(p('r3.git'), 'ls-tree', '-r', '--name-only', 'main').trim().split('\n').length, 6); assert.ok(fs.existsSync(p('w3/huge.pdf'))); assert.deepEqual((await b.sync()).big, ['huge.pdf']);
+});

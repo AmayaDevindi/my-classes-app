@@ -4,11 +4,11 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { DATA_FILE, mergeData, stable, emptyData } from './docs/lib.js';
+import { DATA_FILE, mergeData, stable, emptyData, mergeMarks } from './docs/lib.js';
 
 const EMPTY = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 export const TOO_BIG = 95 * 1024 * 1024;
-const BATCH = 60 * 1024 * 1024;
+const BATCH = 8 * 1024 * 1024;
 
 export function findGit() {
   const list = ['git'];
@@ -37,16 +37,16 @@ export class Backup {
     conf.forEach(([k, v], i) => { e['GIT_CONFIG_KEY_' + i] = k; e['GIT_CONFIG_VALUE_' + i] = v; });
     return e;
   }
-  async git(args, { input, auth, ok } = {}) {
+  async git(args, { input, auth, ok, onLine } = {}) {
     const bin = await this.exe();
     return new Promise((res, rej) => {
       const c = spawn(bin, args, { cwd: this.work, env: this.env(auth), windowsHide: true });
       const out = [], err = [];
-      c.stdout.on('data', (d) => out.push(d)); c.stderr.on('data', (d) => err.push(d));
+      c.stdout.on('data', (d) => out.push(d)); c.stderr.on('data', (d) => { err.push(d); onLine?.(String(d)); });
       c.on('error', rej);
       c.on('close', (code) => {
         const o = Buffer.concat(out).toString(), e = Buffer.concat(err).toString();
-        if (code === 0) res(o); else if (ok) res(null); else rej(new Error(e.trim().split('\n').slice(-3).join(' ') || 'git ' + args[0] + ' failed'));
+        if (code === 0) res(o); else if (ok) res(null); else rej(new Error(e.split(/[\r\n]+/).filter((l) => l.trim() && !/(objects|deltas): |^(Delta|Total)/.test(l)).slice(-3).join(' ') || 'git ' + args[0] + ' failed'));
       });
       if (input !== undefined) c.stdin.end(input); else c.stdin.end();
     });
@@ -94,25 +94,47 @@ export class Backup {
   }
   sync(reason) { return (this.queue = this.queue.catch(() => {}).then(() => this.run(reason))); }
 
+  // Files that GitHub gave up on because the internet was too slow. Tried again only when the file changes.
+  slowFile() { return path.join(this.dir, 'too-slow.json'); }
+  slow() { try { return JSON.parse(fs.readFileSync(this.slowFile(), 'utf8')); } catch { return {}; } }
+  // Undo saved parts that never reached GitHub, so they can be sent again in smaller parts. Files are not touched.
+  async rewind() {
+    if (!this.remote || !(await this.unpushed())) return;
+    const up = 'refs/remotes/origin/' + this.branch;
+    if (!(await this.hasRef(up))) { await this.git(['update-ref', '-d', 'refs/heads/' + this.branch]); await this.git(['read-tree', '--empty']); }
+    else if ((await this.git(['merge-base', '--is-ancestor', up, 'HEAD'], { ok: true })) !== null) await this.git(['reset', '-q', '--mixed', up]);
+  }
   async run(reason = 'Update') {
     await this.setup();
-    const big = this.only ? [] : this.bigFiles();
+    await this.fetch();
+    await this.rewind();
+    const size = (f) => { try { return fs.statSync(path.join(this.work, f)).size; } catch { return 0; } };
+    const slow = this.slow(), late = Object.keys(slow).filter((f) => size(f) === slow[f]);
+    const big = this.only ? [] : [...this.bigFiles(), ...late];
     this.exclude(big);
     const files = await this.changed();
-    const size = (f) => { try { return fs.statSync(path.join(this.work, f)).size; } catch { return 0; } };
     // Small files (notes, fees) go first, so the important things are safe early.
     files.sort((a, b) => size(a) - size(b));
     const groups = []; let g = [], n = 0;
     for (const f of files) { const s = size(f); if (g.length && n + s > BATCH) { groups.push(g); g = []; n = 0; } g.push(f); n += s; }
     if (g.length) groups.push(g);
     const stamp = new Date().toLocaleString('en-GB');
-    await this.fetch();
+    const sizes = groups.map((x) => x.reduce((a, f) => a + size(f) + 1, 0)), all = sizes.reduce((a, b) => a + b, 0); let sent = 0, shown = -1;
     for (let i = 0; i < groups.length; i++) {
-      if (groups.length > 1) this.onState('Backing up part ' + (i + 1) + ' of ' + groups.length);
+      this.sent = (part) => { const p = Math.min(99, Math.floor(((sent + sizes[i] * part) / all) * 100)); if (p > shown) this.onState('Backing up', (shown = p)); };
+      if (groups.length > 1) this.sent(0); else this.sent = null;   // a small everyday change needs no bar
       await this.commit(groups[i], reason + ', ' + stamp);
       if (i === 0) await this.integrate();
-      if (i < groups.length - 1) await this.push();
+      try { await this.push(); }
+      catch (e) {
+        const one = groups[i].length === 1 && groups[i][0];
+        if (!one || size(one) < BATCH || !SLOW.test(e.message)) throw e;
+        slow[one] = size(one); fs.writeFileSync(this.slowFile(), JSON.stringify(slow)); big.push(one); this.exclude(big);
+        await this.fetch(); await this.rewind();
+      }
+      sent += sizes[i];
     }
+    this.sent = null;
     if (!groups.length) await this.integrate();
     await this.push();
     return { big };
@@ -121,8 +143,12 @@ export class Backup {
   async push() {
     if (!this.remote || !(await this.unpushed())) return;
     for (let i = 0; ; i++) {
-      try { await this.git(['push', '-q', 'origin', 'HEAD:refs/heads/' + this.branch], { auth: true }); break; }
-      catch (e) { if (i >= 2 || !/rejected|fetch first|non-fast-forward/i.test(e.message)) throw e; await this.fetch(); await this.integrate(); }
+      try { await this.git(['push', '--progress', 'origin', 'HEAD:refs/heads/' + this.branch], { auth: true, onLine: (t) => { const m = [...t.matchAll(/Writing objects:\s+(\d+)%/g)].pop(); if (m) this.sent?.(m[1] / 100); } }); break; }
+      catch (e) {
+        if (i >= 2) throw e;
+        if (SLOW.test(e.message)) { await new Promise((r) => setTimeout(r, this.pause ?? 3000)); await this.fetch(); if (!(await this.unpushed())) return; continue; }
+        if (!/rejected|fetch first|non-fast-forward/i.test(e.message)) throw e; await this.fetch(); await this.integrate();
+      }
     }
     await this.fetch();
   }
@@ -148,6 +174,8 @@ export class Backup {
       if (f === DATA_FILE) {
         const doc = mergeData(local ? JSON.parse(local) : emptyData(), JSON.parse(buf));
         write(f, stable(doc)); touched.push(f);
+      } else if (local && mine.has(f) && f.startsWith('_app/marks/')) {   // drawings from both sides are kept
+        try { write(f, JSON.stringify(mergeMarks(JSON.parse(local), JSON.parse(buf)))); touched.push(f); } catch {}
       } else if (!mine.has(f) || !local) { write(f, buf); touched.push(f); }
       else { const e = path.extname(f), copy = f.slice(0, f.length - e.length) + ' (phone copy)' + e; write(copy, buf); touched.push(copy); }
     }
@@ -155,4 +183,5 @@ export class Backup {
     await this.git(['commit', '-q', '--no-edit', '-m', 'Changes from the phone']);
   }
 }
+const SLOW = /HTTP 408|RPC failed|hung up|unexpected disconnect|timed? ?out|connection was reset/i;
 const safe = (f) => !path.isAbsolute(f) && !f.split('/').some((x) => x === '..' || x === '.git');

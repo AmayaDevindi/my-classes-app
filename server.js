@@ -65,12 +65,12 @@ const listeners = new Set();
 const send = (type, body = {}) => { for (const r of listeners) r.write('data: ' + JSON.stringify({ type, ...body }) + '\n\n'); };
 
 /* ---------- backup ---------- */
-const status = { ready: false, busy: false, message: '', error: '', last: conf.last, waiting: null, big: [] };
+const status = { ready: false, busy: false, message: '', progress: null, error: '', last: conf.last, waiting: null, big: [] };
 let notes;
 function makeBackup() {
   const ready = !!(conf.token && conf.owner && conf.repo);
   status.ready = ready;
-  notes = ready ? new Backup({ work: ROOT, dir: path.join(LOCAL, 'notes.git'), token: conf.token, remote: GITHUB + '/' + conf.owner + '/' + conf.repo + '.git', onState: (m) => tell({ message: m }) }) : null;
+  notes = ready ? new Backup({ work: ROOT, dir: path.join(LOCAL, 'notes.git'), token: conf.token, remote: GITHUB + '/' + conf.owner + '/' + conf.repo + '.git', onState: (m, progress = null) => tell({ message: m, progress }) }) : null;
 }
 makeBackup();
 function tell(x) { Object.assign(status, x); send('status', { status }); }
@@ -78,7 +78,7 @@ let running = null;
 function backup(reason) {
   if (!notes) return Promise.reject(fail(400, 'Connect GitHub in Settings first'));
   if (running) { again = true; return running; }
-  tell({ busy: true, error: '', message: 'Backing up' });
+  tell({ busy: true, error: '', message: 'Backing up', progress: null });
   running = notes.sync(reason).then(async ({ big }) => {
     conf.last = new Date().toISOString(); saveConf();
     tell({ busy: false, message: '', last: conf.last, big, waiting: await notes.waiting() });
@@ -118,7 +118,7 @@ async function calendar(body) {
 }
 
 /* ---------- requests ---------- */
-const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', mjs: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', json: 'application/json', webmanifest: 'application/manifest+json', txt: 'text/plain; charset=utf-8', md: 'text/plain; charset=utf-8', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml', woff2: 'font/woff2', pdf: 'application/pdf', mp4: 'video/mp4', mp3: 'audio/mpeg' };
+const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', mjs: 'text/javascript; charset=utf-8', wasm: 'application/wasm', css: 'text/css; charset=utf-8', json: 'application/json', webmanifest: 'application/manifest+json', txt: 'text/plain; charset=utf-8', md: 'text/plain; charset=utf-8', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml', woff2: 'font/woff2', pdf: 'application/pdf', mp4: 'video/mp4', mp3: 'audio/mpeg' };
 const OPENABLE = /\.(pdf|docx?|pptx?|xlsx?|csv|txt|md|png|jpe?g|webp|gif|mp4|mp3|zip)$/i;
 const read = (req, max = 2e6) => new Promise((res, rej) => { const a = []; let n = 0; req.on('data', (d) => { n += d.length; if (n > max) { rej(fail(413, 'Too big')); req.destroy(); } else a.push(d); }); req.on('end', () => res(Buffer.concat(a))); req.on('error', rej); });
 function file(req, res, f, own) {
@@ -127,7 +127,7 @@ function file(req, res, f, own) {
   const ext = path.extname(f).slice(1).toLowerCase();
   const h = { 'content-type': TYPES[ext] || 'application/octet-stream', 'accept-ranges': 'bytes', 'cache-control': 'no-cache', etag: '"' + s.size + '-' + Math.round(s.mtimeMs) + '"', 'x-content-type-options': 'nosniff' };
   if (!own && /^(svg|html?)$/.test(ext)) h['content-security-policy'] = 'sandbox';
-  if (own && ext === 'html') h['content-security-policy'] = "frame-ancestors 'none'";
+  if (own && ext === 'html') h['content-security-policy'] = "frame-ancestors 'self'";
   if (req.headers['if-none-match'] === h.etag) { res.writeHead(304, h); return res.end(); }
   const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
   if (m && (m[1] || m[2])) {
@@ -155,7 +155,7 @@ const routes = {
   'GET /api/notes': (q) => { const dir = q.get('folder') + '/3-notes/'; return Object.fromEntries(tree().filter((f) => f.path.startsWith(dir) && /\.md$/i.test(f.path)).map((f) => [f.path, fs.readFileSync(inside(f.path), 'utf8')])); },
   'POST /api/text': (q, b) => locked(async () => {
     const { path: p, text, was } = JSON.parse(b), f = inside(p);
-    if (!/\.md$/i.test(f)) throw fail(400, 'Only notes can be edited here');
+    if (!/\.md$/i.test(f) && !/^_app\/marks\/.+\.json$/.test(rel(f))) throw fail(400, 'Only notes can be edited here');
     const now = fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : null;
     if (now !== null && was !== undefined && now !== was) throw fail(409, 'This note was changed in Obsidian', { text: now });
     if (now !== text) await writeFile(f, text);
@@ -201,6 +201,14 @@ const routes = {
     if (process.platform !== 'win32') return { ok: false };
     if (fs.statSync(f).isFile() && !OPENABLE.test(f)) throw fail(400, 'This kind of file cannot be opened from here');
     spawn('explorer.exe', [f], { detached: true, stdio: 'ignore' }).unref(); return { ok: true };
+  },
+  // Obsidian only opens files that are inside one of its vaults, so look in its own list first.
+  'POST /api/obsidian': (q, b) => {
+    const f = inside(JSON.parse(b).path); if (!fs.existsSync(f)) throw fail(404, 'This note was moved or renamed. Press Refresh.');
+    let vaults = null; try { vaults = Object.values(JSON.parse(fs.readFileSync(path.join(process.env.APPDATA || LOCAL, 'obsidian', 'obsidian.json'), 'utf8')).vaults || {}).map((v) => v.path); } catch {}
+    const low = (p) => path.resolve(p).toLowerCase(), known = !vaults || vaults.some((v) => v && low(f).startsWith(low(v) + path.sep));
+    if (!known) return { known: false, root: ROOT };
+    const url = 'obsidian://open?path=' + encodeURIComponent(f); if (globalThis.desktopApp?.open) { globalThis.desktopApp.open(url); return { known: true }; } return { known: true, url };
   },
   'POST /api/autostart': (q, b) => {
     if (globalThis.desktopApp) { globalThis.desktopApp.setStart(!!JSON.parse(b).on); return settings(); }

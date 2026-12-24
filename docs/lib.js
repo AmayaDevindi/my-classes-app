@@ -7,8 +7,8 @@ const MARK = /^> \[!bookmark\]/i;
 
 /* ---------- records: every record has t (time changed), newest wins ---------- */
 
-export const emptyData = () => ({ v: 1, students: {}, classes: {}, payments: {}, tasks: {} });
-const TABLES = ['students', 'classes', 'payments', 'tasks'];
+export const emptyData = () => ({ v: 1, students: {}, classes: {}, payments: {}, tasks: {}, plans: {} });
+const TABLES = ['students', 'classes', 'payments', 'tasks', 'plans'];
 
 export function mergeData(a, b) {
   const out = emptyData();
@@ -176,12 +176,17 @@ const natural = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 export const byName = (a, b) => natural.compare(a, b);
 
 // The lesson list for one class. files: { path: text } for its 3-notes folder.
-export function lessons(files) {
-  const list = Object.keys(files).filter((p) => /\.md$/i.test(p)).sort(byName).map((path) => {
-    const file = path.split('/').pop(), note = parseNote(files[path], file), ps = parts(note);
+// Some classes follow the school's order, not the book's: plan.terms = [{ name, files: [paths in order] }, ...]. Notes in no list go in the last term.
+// plan.covered = { 'path#heading': 'term name' } : parts already taught in another term's lesson, so they do not count twice.
+export function lessons(files, plan) {
+  const terms = plan?.terms?.length ? plan.terms : null, covered = (terms && plan.covered) || {};
+  const place = (p) => { const i = terms.findIndex((t) => t.files.includes(p)), n = i < 0 ? terms.length - 1 : i, k = terms[n].files.indexOf(p); return [n, k < 0 ? 1e6 : k]; };
+  const list = Object.keys(files).filter((p) => /\.md$/i.test(p)).sort((a, b) => { if (terms) { const x = place(a), y = place(b); if (x[0] !== y[0] || x[1] !== y[1]) return x[0] - y[0] || x[1] - y[1]; } return byName(a, b); }).map((path) => {
+    const file = path.split('/').pop(), note = parseNote(files[path], file); if (terms) for (const s of note.sections) if (covered[path + '#' + s.title]) { s.extra = true; s.covered = covered[path + '#' + s.title]; }
+    const ps = parts(note);
     const plan = /^00\b/.test(file), done = !plan && ps.every((s) => s.taught), marked = note.sections.find((s) => s.mark);
-    const group = path.split('/3-notes/')[1].split('/').slice(0, -1).join('/');
-    return { path, group, name: file.replace(/\.md$/i, ''), note, parts: ps, plan, done, marked, partly: !plan && !done && (ps.some((s) => s.taught) || !!marked) };
+    const group = terms ? terms[place(path)[0]].name : path.split('/3-notes/')[1].split('/').slice(0, -1).join('/');
+    return { path, group, term: terms ? place(path)[0] : -1, name: file.replace(/\.md$/i, ''), note, parts: ps, plan, done, marked, partly: !plan && !done && (ps.some((s) => s.taught) || !!marked) };
   });
   const real = list.filter((l) => !l.plan);
   const current = real.find((l) => l.marked && !l.done) || real.find((l) => l.partly) || real.find((l) => !l.done) || null;
@@ -208,4 +213,18 @@ export function addToLog(text, row) {
   });
   lines.splice(end + 1, 0, '| ' + cells.join(' | ') + ' |');
   return lines.join(nl);
+}
+
+// The last filled row of the class log, as { date, pages, did, homework }.
+export function lastLog(text) {
+  const lines = split(text || ''), h = lines.findIndex((l) => /^## Class log/i.test(l)); if (h < 0) return null;
+  const rows = []; for (let i = h + 1; i < lines.length && !/^## /.test(lines[i]); i++) if (/^\|/.test(lines[i])) rows.push(lines[i].split('|').slice(1, -1).map((c) => c.trim()));
+  if (rows.length < 3) return null; const head = rows[0].map((c) => c.toLowerCase()), row = rows.at(-1); if (!row.some(Boolean)) return null;
+  const get = (re) => row[head.findIndex((c) => re.test(c))] || ''; return { date: get(/date/), pages: get(/pages?$/), did: get(/did/), homework: get(/homework/) };
+}
+
+// Drawings and highlights: keep every mark from both sides, the newer one when both changed it.
+export function mergeMarks(a, b) {
+  const m = new Map(); for (const x of [...(a.marks || []), ...(b.marks || [])]) { const o = m.get(x.id); if (!o || String(x.modified || '') > String(o.modified || '')) m.set(x.id, x); }
+  return { v: 1, marks: [...m.values()] };
 }

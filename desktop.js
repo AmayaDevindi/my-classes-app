@@ -46,7 +46,7 @@ else {
       app.setAppUserModelId('lk.myclasses.app'); nativeTheme.themeSource = 'dark'; Menu.setApplicationMenu(null);
       const root = await findNotes(); if (!root) return app.quit();
       const showTray = () => { if (tray || !startsAlone()) return; tray = new Tray(ICON); tray.setToolTip('My Classes'); tray.on('click', open); tray.setContextMenu(Menu.buildFromTemplate([{ label: 'Open My Classes', click: open }, { label: 'Close completely', click: () => app.quit() }])); };
-      globalThis.desktopApp = { starts: startsAlone, setStart: (on) => { app.setLoginItemSettings({ openAtLogin: on, args: ['--hidden'] }); if (on) showTray(); else { tray?.destroy(); tray = null; } } };
+      globalThis.desktopApp = { open: outside, starts: startsAlone, setStart: (on) => { app.setLoginItemSettings({ openAtLogin: on, args: ['--hidden'] }); if (on) showTray(); else { tray?.destroy(); tray = null; } } };
       process.env.CLASSES_ROOT = root; process.env.PORT = String(PORT);
       await import('./server.js'); await waitForServer(); showTray();
       if (!process.argv.includes('--hidden')) open();

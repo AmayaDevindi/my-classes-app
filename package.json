@@ -1,0 +1,10 @@
+{
+  "name": "study-app",
+  "productName": "Study",
+  "version": "2.1.1",
+  "description": "BA, BIT and Classes in one place",
+  "author": "Amaya Devindi",
+  "private": true,
+  "type": "module",
+  "main": "desktop.js"
+}

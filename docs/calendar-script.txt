@@ -1,0 +1,113 @@
+// Study: lets your app read and change your Google Calendar, and signs in your phone.
+// Runs in your own Google account. Keep this key private.
+var KEY = 'PUT-YOUR-KEY-HERE';
+
+function doPost(e) {
+  var out;
+  try {
+    var b = JSON.parse(e.postData.contents);
+    if (b.op === 'signin') return answer(signIn(b));   // the phone has no key yet
+    if (b.key !== KEY) throw new Error('Wrong key');
+    if (typeof Calendar === 'undefined') throw new Error('Add the Google Calendar API under Services, then deploy again');
+    out = run(b);
+  } catch (err) { out = { error: String(err.message || err) }; }
+  return answer(out);
+}
+function answer(out) { return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON); }
+function doGet() { return ContentService.createTextOutput('The Study script is running.'); }
+
+// The phone sign-in. Only a locked box is kept here, and this script cannot open it.
+function hashOf(salt, auth) { return Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, salt + '|' + auth)); }
+function signUp(b) {
+  if (!b.name || !/^[0-9a-f]{64}$/.test(b.auth) || !b.box || b.box.length > 6000) throw new Error('The sign-in was not complete');
+  var salt = Utilities.getUuid();
+  PropertiesService.getScriptProperties().setProperty('sign', JSON.stringify({ name: b.name, salt: salt, hash: hashOf(salt, b.auth), box: b.box, bad: 0, until: 0 }));
+  return { ok: true };
+}
+function signIn(b) {
+  var lock = LockService.getScriptLock(); lock.waitLock(10000);
+  try {
+    var store = PropertiesService.getScriptProperties(), s = JSON.parse(store.getProperty('sign') || 'null'), now = Date.now();
+    if (!s) return { error: 'Choose a name and password on the laptop first' };
+    if (s.until > now) return { error: 'Too many wrong tries. Wait 15 minutes, then try again.' };
+    if (s.name === b.name && s.hash === hashOf(s.salt, String(b.auth))) { if (s.bad) { s.bad = 0; store.setProperty('sign', JSON.stringify(s)); } return { box: s.box }; }
+    s.bad = (s.bad || 0) + 1; if (s.bad >= 5) { s.bad = 0; s.until = now + 15 * 60000; }
+    store.setProperty('sign', JSON.stringify(s)); return { error: 'The name or password is not right' };
+  } finally { lock.releaseLock(); }
+}
+
+function run(b) {
+  if (b.op === 'signup') return signUp(b);
+  if (b.op === 'list') return list(b.from, b.to);
+  if (b.op === 'create') return { event: small(Calendar.Events.insert(body(b.event, b.event.weekly), b.cal || 'primary'), b.cal) };
+  if (b.op === 'update') return update(b);
+  if (b.op === 'delete') return remove(b);
+  throw new Error('Unknown request');
+}
+
+function list(from, to) {
+  var tz = Calendar.Settings.get('timezone').value, calendars = [], events = [];
+  Calendar.CalendarList.list({ maxResults: 100 }).items.forEach(function (c) {
+    if (c.selected === false && !c.primary) return;
+    calendars.push({ id: c.id, name: c.summaryOverride || c.summary, colour: c.backgroundColor, write: c.accessRole === 'owner' || c.accessRole === 'writer', primary: !!c.primary });
+    var page;
+    do {
+      var r = Calendar.Events.list(c.id, { timeMin: from, timeMax: to, singleEvents: true, orderBy: 'startTime', maxResults: 2500, pageToken: page, timeZone: tz });
+      (r.items || []).forEach(function (x) { if (x.status !== 'cancelled' && x.start) events.push(small(x, c.id)); });
+      page = r.nextPageToken;
+    } while (page);
+  });
+  return { events: events, calendars: calendars, tz: tz, at: new Date().toISOString() };
+}
+
+function small(x, cal) {
+  var allDay = !!x.start.date, mine = (x.extendedProperties && x.extendedProperties.private) || {};
+  return { id: x.id, cal: cal || 'primary', title: x.summary || '(No title)', note: x.description || '', place: x.location || '', colour: x.colorId || '', allDay: allDay,
+    start: allDay ? x.start.date : x.start.dateTime.slice(0, 16), end: allDay ? x.end.date : x.end.dateTime.slice(0, 16), series: x.recurringEventId || '',
+    mode: mine.mode || '', folder: mine.folder || '', due: mine.due === '1' };
+}
+
+function body(ev, weekly) {
+  var tz = Calendar.Settings.get('timezone').value;
+  var t = function (v) { return ev.allDay ? { date: v.slice(0, 10), dateTime: null, timeZone: null } : { dateTime: v.slice(0, 16) + ':00', timeZone: tz, date: null }; };
+  var o = { summary: ev.title, start: t(ev.start), end: t(ev.end) };
+  if (ev.note !== undefined) o.description = ev.note;
+  if (ev.colour) o.colorId = String(ev.colour);
+  if (ev.mode !== undefined) o.extendedProperties = { private: { mode: ev.mode || '', folder: ev.folder || '', due: ev.due ? '1' : '' } };   // BA, BIT, Classes or Other
+  if (ev.remind) o.reminders = ev.remind.length ? { useDefault: false, overrides: ev.remind.map(function (m) { return { method: 'popup', minutes: m }; }) } : { useDefault: true };
+  if (weekly) o.recurrence = ['RRULE:FREQ=WEEKLY'];
+  return o;
+}
+
+function update(b) {
+  var cal = b.cal || 'primary';
+  if (b.scope !== 'later') {
+    var patch = body(b.event, b.event.weekly);
+    if (b.event.colour === '') patch.colorId = null;
+    return { event: small(Calendar.Events.patch(patch, cal, b.id), cal) };
+  }
+  var one = Calendar.Events.get(cal, b.id), master = Calendar.Events.get(cal, one.recurringEventId || b.id);
+  var fresh = body(b.event);
+  fresh.recurrence = (master.recurrence || ['RRULE:FREQ=WEEKLY']).filter(function (r) { return /^RRULE/.test(r); }).map(function (r) { return r.replace(/;COUNT=\d+/, ''); });
+  if (b.event.colour === '') delete fresh.colorId;
+  var made = Calendar.Events.insert(fresh, cal);
+  stop(cal, master, one);
+  return { event: small(made, cal), reload: true };
+}
+
+function remove(b) {
+  var cal = b.cal || 'primary';
+  if (b.scope !== 'later') { Calendar.Events.remove(cal, b.id); return { ok: true }; }
+  var one = Calendar.Events.get(cal, b.id);
+  stop(cal, Calendar.Events.get(cal, one.recurringEventId || b.id), one);
+  return { ok: true, reload: true };
+}
+
+// Ends a repeating event just before the chosen one. Earlier ones stay.
+function stop(cal, master, one) {
+  var when = one.originalStartTime || one.start, first = master.start.dateTime || master.start.date, here = when.dateTime || when.date;
+  if (!master.recurrence || new Date(here).getTime() <= new Date(first).getTime()) { Calendar.Events.remove(cal, master.id); return; }
+  var until = when.date ? new Date(new Date(when.date).getTime() - 864e5).toISOString().slice(0, 10).replace(/-/g, '')
+    : new Date(new Date(when.dateTime).getTime() - 1000).toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
+  Calendar.Events.patch({ recurrence: master.recurrence.map(function (r) { return /^RRULE/.test(r) ? r.replace(/;(UNTIL|COUNT)=[^;]*/g, '') + ';UNTIL=' + until : r; }) }, cal, master.id);
+}
